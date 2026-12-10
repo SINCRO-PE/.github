@@ -43,9 +43,14 @@ jobs:
   # PLAT-2660: ese mismo merge genera un push a develop/main, que antes volvía a correr el análisis completo
   # porque este job solo evaluaba en pull_request. Ahora también evalúa en push: si el commit pusheado es un
   # merge de 2 padres (gh pr merge --merge) y el padre "destino" (antes del merge) ya es ancestro del padre
-  # "origen" (la rama integrada), el árbol resultante es idéntico al de esa rama de origen y ya se analizó antes
-  # (por su propio push o por el PR). Un push sin ese patrón (squash, rebase, commit directo, o merge divergente)
-  # no se puede verificar así y corre completo.
+  # "origen" (la rama integrada), Y ADEMÁS el árbol del merge es idéntico al árbol de ese padre "origen" (nadie
+  # coló cambios extra en el merge con --no-commit), el resultado es exactamente la rama de origen, que ya se
+  # analizó antes (por su propio push o por el PR). Un push sin ese patrón (squash, rebase, commit directo, árbol
+  # distinto, o merge divergente) no se puede verificar así y corre completo.
+  #
+  # Este skip asume que el merge llegó vía un PR cuyo check "Quality Gate" era requerido por branch protection
+  # (ver comentario al inicio del archivo): si esa rama de origen no pasó ese check, el PR nunca debería haber
+  # podido mergearse. No es una garantía propia de este job, es un supuesto sobre la configuración del repo.
   promotion:
     name: Promoción ya analizada
     if: >-
@@ -73,18 +78,28 @@ jobs:
             base="$BASE_SHA"
             head="$HEAD_SHA"
           else
-            parents=$(git cat-file -p HEAD | grep -c '^parent ')
-            if [ "$parents" -ne 2 ]; then
-              echo "Push sin merge commit de 2 padres (squash/rebase/commit directo): se analiza completo."
+            # rev-list siempre devuelve 0 (incluso en un commit raíz, sin padres), a diferencia de
+            # `grep -c` -que falla con exit 1 si no hay match y tumba el step bajo `set -e`- y no
+            # depende de parsear el mensaje del commit, donde la palabra "parent" podría aparecer.
+            parent_shas=$(git rev-list --parents -n1 HEAD | cut -d' ' -f2-)
+            parent_count=$(echo "$parent_shas" | wc -w)
+            if [ "$parent_count" -ne 2 ]; then
+              echo "Push sin merge commit de 2 padres (squash/rebase/commit directo/raíz): se analiza completo."
               exit 0
             fi
-            base=$(git rev-parse HEAD^1)
-            head=$(git rev-parse HEAD^2)
+            base=$(echo "$parent_shas" | cut -d' ' -f1)
+            head=$(echo "$parent_shas" | cut -d' ' -f2)
           fi
-          if git merge-base --is-ancestor "$base" "$head"; then
+          # La ancestría por sí sola no alcanza: alguien pudo mergear a mano con --no-commit y colar
+          # cambios extra en el merge. Por eso también se exige que el árbol resultante (HEAD, que acá
+          # es el merge real en push o el merge de prueba que actions/checkout trae en pull_request)
+          # sea idéntico al árbol de la rama de origen -sin eso, el merge no es "puro" y no se puede
+          # asumir que ya se analizó-.
+          if git merge-base --is-ancestor "$base" "$head" \
+            && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$head^{tree}")" ]; then
             echo "analyzed=true" >> "$GITHUB_OUTPUT"
           else
-            echo "La rama de origen no contiene a la de destino: se analiza el resultado combinado."
+            echo "La rama de origen no contiene a la de destino, o el árbol del merge difiere: se analiza el resultado combinado."
           fi
 
   sonar:

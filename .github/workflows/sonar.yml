@@ -39,13 +39,22 @@ jobs:
   # la de destino produce, al mergear, exactamente el árbol de la rama de origen, que ya se analizó en su push.
   # Solo en ese caso se omite "Quality Gate". Si las ramas divergen (p. ej. un hotfix en main que develop aún no
   # tiene), el resultado combinado nunca se probó y el análisis corre completo.
+  #
+  # PLAT-2660: ese mismo merge genera un push a develop/main, que antes volvía a correr el análisis completo
+  # porque este job solo evaluaba en pull_request. Ahora también evalúa en push: si el commit pusheado es un
+  # merge de 2 padres (gh pr merge --merge) y el padre "destino" (antes del merge) ya es ancestro del padre
+  # "origen" (la rama integrada), el árbol resultante es idéntico al de esa rama de origen y ya se analizó antes
+  # (por su propio push o por el PR). Un push sin ese patrón (squash, rebase, commit directo, o merge divergente)
+  # no se puede verificar así y corre completo.
   promotion:
     name: Promoción ya analizada
     if: >-
-      ${{ github.event_name == 'pull_request'
-        && github.event.pull_request.head.repo.full_name == github.repository
-        && ((github.head_ref == 'develop' && github.base_ref == 'main')
-          || (github.head_ref == 'main' && github.base_ref == 'develop')) }}
+      ${{ (github.event_name == 'pull_request'
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && ((github.head_ref == 'develop' && github.base_ref == 'main')
+              || (github.head_ref == 'main' && github.base_ref == 'develop')))
+          || (github.event_name == 'push'
+            && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -56,10 +65,23 @@ jobs:
           fetch-depth: 0
       - id: ancestry
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$BASE_SHA"
+            head="$HEAD_SHA"
+          else
+            parents=$(git cat-file -p HEAD | grep -c '^parent ')
+            if [ "$parents" -ne 2 ]; then
+              echo "Push sin merge commit de 2 padres (squash/rebase/commit directo): se analiza completo."
+              exit 0
+            fi
+            base=$(git rev-parse HEAD^1)
+            head=$(git rev-parse HEAD^2)
+          fi
+          if git merge-base --is-ancestor "$base" "$head"; then
             echo "analyzed=true" >> "$GITHUB_OUTPUT"
           else
             echo "La rama de origen no contiene a la de destino: se analiza el resultado combinado."
